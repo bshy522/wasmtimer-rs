@@ -24,7 +24,7 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::js::performance_clock_reading;
+use crate::js;
 
 /// Aligns per-worker `performance.now()` readings onto a shared monotonic timeline
 /// in WebAssembly linear memory by offsetting each worker's `performance.timeOrigin`
@@ -48,28 +48,31 @@ impl SharedMonotonicClock {
         }
     }
 
-    fn read_micros(&self, time_origin_ms: Option<f64>, now_ms: f64) -> u64 {
-        let elapsed_ms = match time_origin_ms {
-            Some(origin) if origin.is_finite() && origin >= 0.0 => {
-                // Subtract origins before adding `now_ms` to preserve sub-millisecond precision.
-                let base = *self.base_origin_ms.get_or_init(|| origin);
-                (origin - base) + now_ms
-            }
-            _ => now_ms,
-        };
-        let micros = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
-            (elapsed_ms * 1000.0) as u64
+    fn offset_ms(&self, origin: f64) -> f64 {
+        if origin.is_finite() && origin >= 0.0 {
+            origin - self.base_origin_ms.get_or_init(|| origin)
         } else {
-            0
-        };
-        self.clamp_monotonic(micros)
+            0.0
+        }
+    }
+
+    fn read_micros(&self, offset_ms: f64, now_ms: f64) -> u64 {
+        let micros = (offset_ms + now_ms) * 1000.0;
+        // A non-finite reading must not pin every worker at u64::MAX.
+        self.clamp_monotonic(if micros.is_finite() { micros as u64 } else { 0 })
     }
 
     #[cfg(target_has_atomic = "64")]
     fn clamp_monotonic(&self, micros: u64) -> u64 {
-        self.max_micros
-            .fetch_max(micros, std::sync::atomic::Ordering::Relaxed)
-            .max(micros)
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Browser clocks are coarsened. Avoid a contended read-modify-write
+        // when this tick was already observed by another worker.
+        let previous = self.max_micros.load(Relaxed);
+        if micros <= previous {
+            return previous;
+        }
+        self.max_micros.fetch_max(micros, Relaxed).max(micros)
     }
 
     #[cfg(not(target_has_atomic = "64"))]
@@ -83,6 +86,16 @@ impl SharedMonotonicClock {
 }
 
 static SHARED_CLOCK: SharedMonotonicClock = SharedMonotonicClock::new();
+
+thread_local! {
+    // Performance handles belong to their worker. Its time origin is constant
+    // for the lifetime of that worker, so only now() crosses into JS per read.
+    static WORKER_CLOCK: (js::Performance, f64) = {
+        let performance = js::performance();
+        let offset = SHARED_CLOCK.offset_ms(performance.time_origin());
+        (performance, offset)
+    };
+}
 
 #[derive(Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash, Debug)]
 pub struct Instant(Duration);
@@ -99,8 +112,12 @@ impl Instant {
     }
 
     pub(crate) fn now_js() -> Instant {
-        let (time_origin_ms, now_ms) = performance_clock_reading();
-        let val = SHARED_CLOCK.read_micros(time_origin_ms, now_ms);
+        let val = if cfg!(target_feature = "atomics") {
+            WORKER_CLOCK
+                .with(|(performance, offset)| SHARED_CLOCK.read_micros(*offset, performance.now()))
+        } else {
+            (js::performance().now() * 1000.0) as u64
+        };
         Instant(Duration::from_micros(val))
     }
 
@@ -455,17 +472,37 @@ mod tests {
     #[test]
     fn aligns_readings_across_workers_with_different_time_origins() {
         let clock = SharedMonotonicClock::new();
-        let t1 = clock.read_micros(Some(1_700_000_001_000.0), 1_900.0);
-        let t2 = clock.read_micros(Some(1_700_000_002_750.0), 166.0);
+        let t1 = clock.read_micros(clock.offset_ms(1_700_000_001_000.0), 1_900.0);
+        let t2 = clock.read_micros(clock.offset_ms(1_700_000_002_750.0), 166.0);
         assert_eq!(t2 - t1, 16_000);
+    }
+
+    #[test]
+    fn older_worker_can_read_after_a_newer_worker_sets_the_base() {
+        let clock = SharedMonotonicClock::new();
+        let newer = clock.offset_ms(1_700_000_002_750.0);
+        let older = clock.offset_ms(1_700_000_001_000.0);
+        assert_eq!(older, -1_750.0);
+        assert_eq!(clock.read_micros(newer, 150.0), 150_000);
+        assert_eq!(clock.read_micros(older, 1_916.0), 166_000);
+        assert_eq!(clock.read_micros(newer, 190.0), 190_000);
+    }
+
+    #[test]
+    fn non_finite_readings_do_not_freeze_the_clock() {
+        let clock = SharedMonotonicClock::new();
+        assert_eq!(clock.read_micros(0.0, 1.0), 1_000);
+        assert_eq!(clock.read_micros(0.0, f64::INFINITY), 1_000);
+        assert_eq!(clock.read_micros(0.0, f64::NAN), 1_000);
+        assert_eq!(clock.read_micros(0.0, 2.0), 2_000);
     }
 
     #[test]
     fn clamps_slight_cross_worker_backwards_rounding_monotonically() {
         let clock = SharedMonotonicClock::new();
-        let t1 = clock.read_micros(Some(1_000.0), 500.5);
-        let t2 = clock.read_micros(Some(1_500.0), 0.2);
-        let t3 = clock.read_micros(Some(1_500.0), 2.0);
+        let t1 = clock.read_micros(clock.offset_ms(1_000.0), 500.5);
+        let t2 = clock.read_micros(clock.offset_ms(1_500.0), 0.2);
+        let t3 = clock.read_micros(clock.offset_ms(1_500.0), 2.0);
         assert_eq!(t2, t1);
         assert_eq!(t3 - t1, 1_500);
     }
@@ -473,9 +510,12 @@ mod tests {
     #[test]
     fn falls_back_safely_when_time_origin_is_missing_or_nan() {
         let clock = SharedMonotonicClock::new();
-        assert_eq!(clock.read_micros(None, 12.5), 12_500);
-        assert_eq!(clock.read_micros(Some(f64::NAN), 15.0), 15_000);
-        assert_eq!(clock.read_micros(Some(f64::INFINITY), 16.0), 16_000);
-        assert_eq!(clock.read_micros(Some(-1.0), 17.0), 17_000);
+        assert_eq!(clock.read_micros(0.0, 12.5), 12_500);
+        assert_eq!(clock.read_micros(clock.offset_ms(f64::NAN), 15.0), 15_000);
+        assert_eq!(
+            clock.read_micros(clock.offset_ms(f64::INFINITY), 16.0),
+            16_000
+        );
+        assert_eq!(clock.read_micros(clock.offset_ms(-1.0), 17.0), 17_000);
     }
 }
